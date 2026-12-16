@@ -35,6 +35,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Configure Docker Hub cache
+        run: |
+          if [ -f /etc/docker/daemon.json ]; then
+            config=/etc/docker/daemon.json
+          else
+            echo '{}' > "$RUNNER_TEMP/docker-daemon-empty.json"
+            config="$RUNNER_TEMP/docker-daemon-empty.json"
+          fi
+          jq '.["registry-mirrors"] = (["https://mirror.gcr.io"] + ((.["registry-mirrors"] // []) | map(select(. != "https://mirror.gcr.io"))))' "$config" > "$RUNNER_TEMP/docker-daemon.json"
+          sudo install -D -m 644 "$RUNNER_TEMP/docker-daemon.json" /etc/docker/daemon.json
+          sudo systemctl restart docker
       - name: Build with runner-provided Docker
         run: docker build -t qsolkcb-qec:ci -f Dockerfile .
       - name: Run complete container suite without swallowing failures

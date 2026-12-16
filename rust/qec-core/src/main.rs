@@ -2,6 +2,8 @@
 //! Bounded line protocol for the differential runner. See README.md.
 #![forbid(unsafe_code)]
 
+mod construct;
+
 use qec_core::{Matrix, Outcome};
 use std::io::{self, BufRead, Read, Write};
 
@@ -62,6 +64,15 @@ fn run(line: &str) -> Option<String> {
 }
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let (process, limit): (fn(&str) -> Option<String>, usize) = match (args.next(), args.next()) {
+        (None, None) => (run, 16384),
+        (Some(cmd), None) if cmd == "construct" => (construct::run, 131072),
+        _ => {
+            eprintln!("INVALID_INPUT");
+            std::process::exit(2);
+        }
+    };
     let mut input = io::stdin().lock();
     // Commit stdout only after EOF. Bound memory even for an endless stream.
     const MAX_OUTPUT: usize = 16 * 1024 * 1024;
@@ -69,13 +80,13 @@ fn main() -> io::Result<()> {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let size = input.by_ref().take(16385).read_until(b'\n', &mut line)?;
+        let size = input.by_ref().take((limit + 1) as u64).read_until(b'\n', &mut line)?;
         if size == 0 {
             break;
         }
         let answer = std::str::from_utf8(&line).ok()
-            .filter(|_| size <= 16384)
-            .and_then(run)
+            .filter(|_| size <= limit)
+            .and_then(process)
             .filter(|s| s.len() < MAX_OUTPUT - output.len());
         if let Some(answer) = answer {
             writeln!(output, "{answer}")?;

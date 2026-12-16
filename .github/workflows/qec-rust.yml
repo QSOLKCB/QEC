@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'rust/qec-core/**'
+      - 'src/qec/generation/deterministic_construction.py'
+      - 'src/qec/experiments/css_equivalence.py'
       - 'src/qec/analysis/trapping_sets.py'
       - 'src/qec/decoder/stability_probe.py'
       - '.github/workflows/qec-rust.yml'

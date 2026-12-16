@@ -100,10 +100,14 @@ class LocalGraphOptimizer:
         self,
         max_steps: int = _DEFAULT_MAX_STEPS,
         seed: int = 42,
+        *,
+        absorbing_set_max_size: int | None = None,
     ) -> None:
         self.max_steps = max_steps
         self.seed = seed
-        self._absorbing_predictor = AbsorbingSetPredictor()
+        self._absorbing_predictor = AbsorbingSetPredictor(
+            max_candidate_size=absorbing_set_max_size,
+        )
         self._residual_analyzer = BPResidualAnalyzer()
         self._cycle_analyzer = CycleTopologyAnalyzer()
         self._bethe_analyzer = BetheHessianAnalyzer()

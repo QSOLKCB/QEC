@@ -8,6 +8,7 @@ field_metrics) does not trigger optional or heavy transitive dependencies.
 import importlib as _importlib
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "TrappingSetDetector": (".trapping_sets", "TrappingSetDetector"),
     "SpectralDiversityConfig": (".spectral_diversity_memory", "SpectralDiversityConfig"),
     "SpectralDiversityMemory": (".spectral_diversity_memory", "SpectralDiversityMemory"),
     "SpectralLandscapeMemory": (".spectral_landscape_memory", "SpectralLandscapeMemory"),
@@ -26,6 +27,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "TrappingSetDetector",
     "SpectralDiversityConfig",
     "SpectralDiversityMemory",
     "SpectralFrustrationAnalyzer",

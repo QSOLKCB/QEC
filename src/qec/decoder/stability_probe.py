@@ -116,7 +116,7 @@ class BPStabilityProbe:
             channel_llr += rng.randn(n) * 0.1
 
             # Run abbreviated min-sum BP
-            converged, iters, osc = self._run_min_sum(
+            converged, iters, osc, cutoff = self._run_min_sum(
                 H_arr, m, n, syndrome, channel_llr,
                 check_to_vars, var_to_checks,
             )
@@ -124,8 +124,7 @@ class BPStabilityProbe:
             total_iterations += iters
             total_oscillation += osc
 
-            if not converged and iters >= self.iterations:
-                # Check if messages diverged (grew very large)
+            if cutoff:
                 diverged_count += 1
             elif not converged:
                 stagnated_count += 1
@@ -158,14 +157,8 @@ class BPStabilityProbe:
         channel_llr: np.ndarray,
         check_to_vars: list[list[int]],
         var_to_checks: list[list[int]],
-    ) -> tuple[bool, int, float]:
-        """Run min-sum BP and return (converged, iterations, oscillation).
-
-        Returns
-        -------
-        tuple[bool, int, float]
-            (converged, iteration_count, oscillation_score)
-        """
+    ) -> tuple[bool, int, float, bool]:
+        """Return convergence, iterations, oscillation and magnitude-cutoff flag."""
         # Messages: check-to-variable
         c2v: dict[tuple[int, int], float] = {}
         for ci in range(m):
@@ -177,6 +170,7 @@ class BPStabilityProbe:
         total_sign_checks = 0
 
         converged = False
+        cutoff = False
         iters = 0
 
         for it in range(self.iterations):
@@ -195,6 +189,11 @@ class BPStabilityProbe:
             # Check-to-variable messages (min-sum)
             for ci in range(m):
                 for vi in check_to_vars[ci]:
+                    # As in BPResidualAnalyzer, an empty set of peers
+                    # contributes no extrinsic information.
+                    if len(check_to_vars[ci]) == 1:
+                        c2v[(ci, vi)] = 0.0
+                        continue
                     min_abs = float("inf")
                     sign_prod = 1.0
                     s = 1.0 if syndrome[ci] == 0 else -1.0
@@ -234,10 +233,11 @@ class BPStabilityProbe:
             # Divergence check: if messages grow too large, flag and stop
             max_msg = max(abs(v) for v in c2v.values()) if c2v else 0.0
             if max_msg > 1e6:
+                cutoff = True
                 break
 
         oscillation = sign_flips / max(total_sign_checks, 1)
-        return converged, iters, oscillation
+        return converged, iters, oscillation, cutoff
 
 
 def estimate_bp_instability(H: np.ndarray, seed: int = 42) -> dict[str, float]:

@@ -91,6 +91,9 @@ class DiscoveryEngine:
         bp_iterations: int = 10,
         memetic_optimization: bool = True,
         local_steps: int = 10,
+        *,
+        absorbing_set_max_size: int | None = None,
+        disable_absorbing_set_risk: bool = False,
     ) -> None:
         self.population_size = population_size
         self.generations = generations
@@ -99,11 +102,14 @@ class DiscoveryEngine:
         self.decoder_aware = decoder_aware
         self.memetic_optimization = memetic_optimization
         self.local_steps = local_steps
+        self.absorbing_set_max_size = absorbing_set_max_size
         self._fitness_engine = FitnessEngine(
             decoder_aware=decoder_aware,
             bp_trials=bp_trials,
             bp_iterations=bp_iterations,
             seed=seed,
+            absorbing_set_max_size=absorbing_set_max_size,
+            disable_absorbing_set_risk=disable_absorbing_set_risk,
         )
         self._population: list[dict[str, Any]] = []
         self._archive: list[dict[str, Any]] = []
@@ -313,6 +319,7 @@ class DiscoveryEngine:
                 parent["H"],
                 operator=operator,
                 seed=mut_seed,
+                absorbing_set_max_size=self.absorbing_set_max_size,
             )
 
             # Repair if needed
@@ -389,6 +396,7 @@ class DiscoveryEngine:
             optimizer = LocalGraphOptimizer(
                 max_steps=self.local_steps,
                 seed=memetic_seed,
+                absorbing_set_max_size=self.absorbing_set_max_size,
             )
             H_optimized = optimizer.optimize(child["H"], self._fitness_engine)
 

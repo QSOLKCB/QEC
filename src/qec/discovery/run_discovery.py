@@ -119,6 +119,9 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    if args.absorbing_set_max_size < 1:
+        parser.error("--absorbing-set-max-size must be positive")
+
     spec = {
         "num_variables": args.num_variables,
         "num_checks": args.num_checks,
@@ -155,6 +158,8 @@ def main() -> None:
         decoder_aware=args.decoder_aware,
         bp_trials=args.bp_trials,
         bp_iterations=args.bp_iterations,
+        absorbing_set_max_size=args.absorbing_set_max_size,
+        disable_absorbing_set_risk=args.disable_absorbing_set_risk,
         memetic_optimization=args.memetic_optimization,
         local_steps=args.local_steps,
     )
@@ -209,6 +214,8 @@ def main() -> None:
             "population": args.population,
             "generations": args.generations,
             "seed": args.seed,
+            "absorbing_set_max_size": args.absorbing_set_max_size,
+            "disable_absorbing_set_risk": args.disable_absorbing_set_risk,
         },
         "best": result["best"],
         "elite_history": result["elite_history"],

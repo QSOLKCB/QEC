@@ -15,6 +15,7 @@ Fully deterministic: no randomness, no global state, no input mutation.
 from __future__ import annotations
 
 from itertools import combinations
+from math import comb
 from typing import Any
 
 import numpy as np
@@ -45,6 +46,8 @@ class TrappingSetDetector:
         max_b: int = _DEFAULT_MAX_B,
         budget: int = _COMBINATORIAL_BUDGET,
     ) -> None:
+        if budget < 0:
+            raise ValueError("budget must be non-negative")
         self.max_a = max_a
         self.max_b = max_b
         self.budget = budget
@@ -66,6 +69,9 @@ class TrappingSetDetector:
             - ``total`` : int — total number of ETS found
             - ``variable_participation`` : list[int] — per-variable count
               of how many ETS each variable node participates in
+            - ``evaluated`` : int — number of subsets actually checked
+            - ``complete`` : bool — false for a partial lexicographic prefix.
+              Partial counts are lower bounds, not unbiased rankings.
         """
         H_arr = np.asarray(H, dtype=np.float64)
         m, n = H_arr.shape
@@ -85,13 +91,15 @@ class TrappingSetDetector:
         total = 0
         evaluated = 0
 
-        for a in range(1, self.max_a + 1):
+        sizes = range(1, min(n, self.max_a) + 1)
+        candidates = sum(comb(n, a) for a in sizes)
+        for a in sizes:
             if evaluated >= self.budget:
                 break
             for subset in combinations(range(n), a):
-                evaluated += 1
-                if evaluated > self.budget:
+                if evaluated >= self.budget:
                     break
+                evaluated += 1
 
                 # Collect all checks connected to any variable in the subset
                 # and count how many variables in the subset each check touches
@@ -133,6 +141,8 @@ class TrappingSetDetector:
             min_size = 0
 
         return {
+            "evaluated": evaluated,
+            "complete": evaluated == candidates,
             "min_size": min_size,
             "counts": counts,
             "total": total,

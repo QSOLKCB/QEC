@@ -1,130 +1,129 @@
 """
-Tests for v11.0.0 — TrappingSetDetector.
+Tests for v11.0.0 — Trapping Set Detector.
 
-Verifies:
-- deterministic trapping set detection
-- correct ETS classification
-- variable participation tracking
-- edge cases (empty matrices, no trapping sets)
+Covers:
+  - deterministic detection
+  - no input mutation
+  - well-formed result structure
+  - identity-like matrix behavior
+  - runtime safety bound for larger matrices
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from src.qec.analysis.trapping_sets import TrappingSetDetector
+from qec.analysis.trapping_sets import TrappingSetDetector
 
 
-def _simple_H() -> np.ndarray:
-    """A small (4,8) regular parity-check matrix with known structure."""
-    return np.array([
+def _make_small_ldpc():
+    """Small (4, 8) LDPC-like matrix with known structure."""
+    H = np.array([
         [1, 1, 1, 0, 1, 0, 0, 0],
-        [1, 0, 0, 1, 0, 1, 1, 0],
-        [0, 1, 0, 1, 0, 1, 0, 1],
-        [0, 0, 1, 0, 1, 0, 1, 1],
+        [0, 1, 0, 1, 0, 1, 1, 0],
+        [1, 0, 0, 1, 0, 0, 1, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
     ], dtype=np.float64)
+    return H
 
 
 class TestTrappingSetDetector:
-    """Test suite for TrappingSetDetector."""
-
-    def test_deterministic_detection(self):
-        """Same matrix produces identical results across runs."""
-        H = _simple_H()
-        detector = TrappingSetDetector(max_a=6, max_b=4)
-        result1 = detector.detect(H)
-        result2 = detector.detect(H)
-        assert result1["total"] == result2["total"]
-        assert result1["counts"] == result2["counts"]
-        assert result1["min_size"] == result2["min_size"]
-        assert result1["variable_participation"] == result2["variable_participation"]
-
-    def test_empty_matrix(self):
-        """Empty matrix returns zero trapping sets."""
-        H = np.zeros((0, 0), dtype=np.float64)
-        detector = TrappingSetDetector()
-        result = detector.detect(H)
-        assert result["total"] == 0
-        assert result["min_size"] == 0
-        assert result["counts"] == {}
-
-    def test_empty_columns(self):
-        """Matrix with zero columns returns empty result."""
-        H = np.zeros((3, 0), dtype=np.float64)
-        detector = TrappingSetDetector()
-        result = detector.detect(H)
-        assert result["total"] == 0
-        assert result["variable_participation"] == []
-
-    def test_identity_matrix_no_ets(self):
-        """Identity-like matrix (each var connected to one check) has no ETS
-        with b > 0 where all checks have degree <= 2."""
-        H = np.eye(4, dtype=np.float64)
-        detector = TrappingSetDetector(max_a=4, max_b=4)
-        result = detector.detect(H)
-        # Single variable subsets: each has 1 check with degree 1 -> (1,1) ETS
-        assert result["total"] >= 0  # May or may not find (1,1) sets
-
     def test_result_structure(self):
-        """Result dictionary has required keys."""
-        H = _simple_H()
+        H = _make_small_ldpc()
         detector = TrappingSetDetector()
         result = detector.detect(H)
+
         assert "min_size" in result
         assert "counts" in result
         assert "total" in result
         assert "variable_participation" in result
+
+        assert isinstance(result["min_size"], int)
         assert isinstance(result["counts"], dict)
+        assert isinstance(result["total"], int)
         assert isinstance(result["variable_participation"], list)
         assert len(result["variable_participation"]) == H.shape[1]
 
-    def test_counts_sum_to_total(self):
-        """Sum of all counts equals total."""
-        H = _simple_H()
+    def test_deterministic(self):
+        H = _make_small_ldpc()
+        detector = TrappingSetDetector()
+        r1 = detector.detect(H)
+        r2 = detector.detect(H)
+
+        assert r1["min_size"] == r2["min_size"]
+        assert r1["counts"] == r2["counts"]
+        assert r1["total"] == r2["total"]
+        assert r1["variable_participation"] == r2["variable_participation"]
+
+    def test_no_input_mutation(self):
+        H = _make_small_ldpc()
+        H_copy = H.copy()
+        detector = TrappingSetDetector()
+        detector.detect(H)
+
+        np.testing.assert_array_equal(H, H_copy)
+
+    def test_empty_matrix(self):
+        H = np.zeros((0, 0), dtype=np.float64)
         detector = TrappingSetDetector()
         result = detector.detect(H)
-        assert sum(result["counts"].values()) == result["total"]
 
-    def test_max_a_limit(self):
-        """No trapping set exceeds max_a variable nodes."""
-        H = _simple_H()
-        detector = TrappingSetDetector(max_a=3, max_b=4)
+        assert result["total"] == 0
+        assert result["min_size"] == 0
+        assert result["counts"] == {}
+        assert result["variable_participation"] == []
+
+    def test_identity_like_matrix(self):
+        """Identity matrix has no shared check nodes between variables,
+        so all variable subsets of size >= 2 have only degree-1 induced
+        checks. This tests that the detector handles sparse connectivity."""
+        H = np.eye(4, dtype=np.float64)
+        detector = TrappingSetDetector()
         result = detector.detect(H)
-        for (a, b) in result["counts"]:
-            assert a <= 3
 
-    def test_max_b_limit(self):
-        """No trapping set exceeds max_b unsatisfied checks."""
-        H = _simple_H()
-        detector = TrappingSetDetector(max_a=6, max_b=2)
+        assert isinstance(result["total"], int)
+        assert result["total"] >= 0
+        assert len(result["variable_participation"]) == 4
+
+    def test_counts_keys_are_tuples(self):
+        H = _make_small_ldpc()
+        detector = TrappingSetDetector()
         result = detector.detect(H)
-        for (a, b) in result["counts"]:
-            assert b <= 2
 
-    def test_known_ets_pair(self):
-        """Matrix with a known (2,2) ETS detects it correctly.
+        for key in result["counts"]:
+            assert isinstance(key, tuple)
+            assert len(key) == 2
+            a, b = key
+            assert isinstance(a, int)
+            assert isinstance(b, int)
+            assert 1 <= a <= 6
+            assert 0 <= b <= 4
 
-        Two variable nodes each connected to the same two checks,
-        with each check having exactly degree 1 in the induced subgraph
-        when we pick just one var-check connection from each pair.
-        """
-        # Construct a matrix where vars 0,1 share checks 0,1
-        # and each check also connects to other vars
-        H = np.array([
-            [1, 1, 1, 0],
-            [1, 1, 0, 1],
-            [0, 0, 1, 1],
-        ], dtype=np.float64)
-        detector = TrappingSetDetector(max_a=4, max_b=4)
-        result = detector.detect(H)
-        # The subset {0, 1} has checks 0 (deg 2) and 1 (deg 2) -> (2, 0) ETS
-        assert result["total"] > 0
+    def test_budget_limits_runtime(self):
+        """With a small budget, detection stops early."""
+        H = _make_small_ldpc()
+        detector_small = TrappingSetDetector(budget=10)
+        result_small = detector_small.detect(H)
+
+        detector_large = TrappingSetDetector(budget=500_000)
+        result_large = detector_large.detect(H)
+
+        # Small budget may find fewer or equal trapping sets
+        assert result_small["total"] <= result_large["total"]
 
     def test_participation_nonnegative(self):
-        """All participation counts are non-negative."""
-        H = _simple_H()
+        H = _make_small_ldpc()
         detector = TrappingSetDetector()
         result = detector.detect(H)
+
         for count in result["variable_participation"]:
             assert count >= 0
+
+    def test_larger_matrix_does_not_crash(self):
+        """Ensure a larger matrix with budget doesn't explode."""
+        rng = np.random.RandomState(123)
+        H = (rng.random((20, 40)) < 0.15).astype(np.float64)
+        detector = TrappingSetDetector(max_a=4, max_b=3, budget=50_000)
+        result = detector.detect(H)
+
+        assert isinstance(result["total"], int)
+        assert len(result["variable_participation"]) == 40

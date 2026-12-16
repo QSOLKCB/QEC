@@ -1,7 +1,7 @@
 """
-v12.0.0 — Guided Mutation Operators.
+v11.0.0 — Guided Mutation Operators.
 
-Twelve deterministic mutation operators guided by spectral and structural
+Seven deterministic mutation operators guided by spectral and structural
 analysis of the Tanner graph.
 
 Operators:
@@ -11,32 +11,7 @@ Operators:
   4. girth_preserving_rewire — rewire without decreasing girth
   5. expansion_driven_rewire — improve neighbourhood expansion
   6. ipr_trapping_pressure — rewire high-IPR variable nodes (proto-trapping sets)
-  7. trapping_set_pressure — break harmful local trapping-set structure
-  8. residual_guided — rewire edges from top-k high-residual to low-residual variables
-  9. absorbing_set_pressure — break predicted absorbing-set structure
- 10. residual_cluster — coordinated rewire of high-residual cluster basins
- 11. spectral_localization — rewire high spectral-pressure edges via NB
-     eigenvector localization
- 12. nonbacktracking_flow — constraint-first shear-minimizing mutation via
-     NB flow analysis and constraint tension gating
-
-v11.2 upgrade: residual_guided_mutation now samples from top-k residual
-variables for improved mutation diversity.  Exports OPERATORS list for
-centralized registry.
-
-v11.3 upgrade: adds absorbing_set_pressure_mutation using NB eigenvector
-localization to identify and disrupt candidate absorbing sets.
-
-v11.5 upgrade: adds residual_cluster_mutation using ResidualClusterAnalyzer
-to identify connected high-residual basins and apply coordinated rewiring.
-
-v11.6 upgrade: adds spectral_localization_mutation using
-SpectralLocalizationAnalyzer to identify and rewire structurally fragile
-edges via non-backtracking eigenvector pressure.
-
-v12.0 upgrade: adds nonbacktracking_flow_mutation using
-NonBacktrackingFlowAnalyzer and ConstraintTensionAnalyzer to apply
-constraint-first shear-minimizing edge rewiring gated by tension threshold.
+  7. trapping_set_pressure — break detected elementary trapping sets (v11.0.0)
 
 Layer 3 — Discovery.
 Does not import or modify the decoder (Layer 1).
@@ -56,6 +31,7 @@ from qec.fitness.spectral_metrics import (
     compute_girth_spectrum,
     compute_ace_spectrum,
 )
+from src.qec.analysis.trapping_sets import TrappingSetDetector
 
 
 _ROUND = 12
@@ -68,11 +44,6 @@ _OPERATORS = [
     "expansion_driven_rewire",
     "ipr_trapping_pressure",
     "trapping_set_pressure",
-    "residual_guided",
-    "absorbing_set_pressure",
-    "residual_cluster",
-    "spectral_localization",
-    "nonbacktracking_flow",
 ]
 
 
@@ -653,7 +624,7 @@ def ipr_trapping_pressure_mutation(
 
 
 # -----------------------------------------------------------
-# 7. Trapping Set Pressure
+# 7. Trapping Set Pressure (v11.0.0)
 # -----------------------------------------------------------
 
 
@@ -662,12 +633,11 @@ def trapping_set_pressure_mutation(
     *,
     seed: int = 0,
 ) -> np.ndarray:
-    """Break harmful local trapping-set structure.
+    """Break detected elementary trapping sets.
 
-    Runs trapping-set detection, identifies variable nodes participating
-    in the most harmful (smallest) trapping sets, removes one safe edge
-    from such a variable, and reconnects to a variable outside the
-    trapping region.
+    Runs the trapping set detector, identifies variable nodes inside
+    the smallest trapping sets, removes one edge from those variables,
+    and reconnects to a variable outside the trapping set region.
 
     Parameters
     ----------
@@ -679,10 +649,8 @@ def trapping_set_pressure_mutation(
     Returns
     -------
     np.ndarray
-        Mutated parity-check matrix with shape preserved.
+        Mutated parity-check matrix.
     """
-    from qec.analysis.trapping_sets import TrappingSetDetector
-
     H_arr = np.asarray(H, dtype=np.float64)
     m, n = H_arr.shape
     H_out = H_arr.copy()
@@ -697,647 +665,44 @@ def trapping_set_pressure_mutation(
     if sum(participation) == 0:
         return H_out
 
-    # Rank variables by participation count (descending), break ties by index
-    ranked_vars = sorted(
-        range(n),
-        key=lambda vi: (-participation[vi], vi),
-    )
-
-    # Identify trapping-region variables (those with nonzero participation)
-    trapping_region = set(vi for vi in range(n) if participation[vi] > 0)
-    outside_region = sorted(vi for vi in range(n) if participation[vi] == 0)
-
     rng = np.random.RandomState(seed)
 
-    for vi_target in ranked_vars:
+    # Target variable with highest trapping-set participation
+    ranked = sorted(range(n), key=lambda vi: (-participation[vi], vi))
+    ts_vars = set(vi for vi in range(n) if participation[vi] > 0)
+
+    for vi_target in ranked:
         if participation[vi_target] == 0:
             break
 
-        # Find checks connected to this variable
         checks = sorted(ci for ci in range(m) if H_out[ci, vi_target] != 0)
-        if not checks:
+        if not checks or H_out[:, vi_target].sum() <= 1:
             continue
 
-        # Safety: variable must keep at least degree 1
-        if H_out[:, vi_target].sum() <= 1:
-            continue
-
-        # Pick a check to disconnect from
         ci_remove = checks[rng.randint(0, len(checks))]
         if H_out[ci_remove].sum() <= 1:
             continue
 
         H_out[ci_remove, vi_target] = 0.0
 
-        # Try to reconnect to a variable outside the trapping region
-        candidates = [
-            vi for vi in outside_region
-            if H_out[ci_remove, vi] == 0.0
-        ]
-
-        if candidates:
-            new_vi = candidates[rng.randint(0, len(candidates))]
-            H_out[ci_remove, new_vi] = 1.0
-        else:
-            # Fallback: any non-edge in this check row
-            fallback = sorted(
-                vi for vi in range(n)
-                if H_out[ci_remove, vi] == 0.0 and vi != vi_target
-            )
-            if fallback:
-                new_vi = fallback[rng.randint(0, len(fallback))]
-                H_out[ci_remove, new_vi] = 1.0
-            else:
-                H_out[ci_remove, vi_target] = 1.0  # Restore
-                continue
-
-        return H_out
-
-    return H_out
-
-
-# -----------------------------------------------------------
-# 8. Residual Guided Mutation
-# -----------------------------------------------------------
-
-
-def residual_guided_mutation(
-    H: np.ndarray,
-    *,
-    seed: int = 0,
-    top_k: int | None = None,
-) -> np.ndarray:
-    """Rewire edges from top-k high-residual to low-residual variable nodes.
-
-    Computes BP residual magnitudes per variable node using a short
-    min-sum BP run, then selects from the top-k highest-residual
-    variables and moves an edge to a low-residual variable to redirect
-    connectivity away from unstable decoder regions.
-
-    v11.2 upgrade: samples from top-k residual variables (default k=5)
-    instead of iterating from the single maximum, improving mutation
-    diversity and search convergence.
-
-    Parameters
-    ----------
-    H : np.ndarray
-        Binary parity-check matrix, shape (m, n).
-    seed : int
-        Deterministic seed.
-    top_k : int or None
-        Number of top-residual variables to sample from.
-        Default: min(5, num_variables).
-
-    Returns
-    -------
-    np.ndarray
-        Mutated parity-check matrix with shape preserved.
-    """
-    from qec.analysis.bp_residuals import BPResidualAnalyzer
-
-    H_arr = np.asarray(H, dtype=np.float64)
-    m, n = H_arr.shape
-    H_out = H_arr.copy()
-
-    if m == 0 or n == 0:
-        return H_out
-
-    # Compute residual map
-    analyzer = BPResidualAnalyzer()
-    bp_seed = _derive_seed(seed, "residual_bp")
-    result = analyzer.compute_residual_map(H_arr, iterations=10, seed=bp_seed)
-    residual_map = result["residual_map"]
-
-    # Rank variable nodes by residual (descending = most unstable first)
-    ranked_high = sorted(
-        range(n),
-        key=lambda vi: (-round(residual_map[vi], _ROUND), vi),
-    )
-
-    # Rank variable nodes by residual (ascending = most stable first)
-    ranked_low = sorted(
-        range(n),
-        key=lambda vi: (round(residual_map[vi], _ROUND), vi),
-    )
-
-    # Top-k high-residual variables to sample from
-    k = top_k if top_k is not None else min(5, n)
-    high_nodes = ranked_high[:k]
-
-    # Bottom-k low-residual candidate targets
-    low_nodes = ranked_low[:k]
-
-    rng = np.random.RandomState(seed)
-
-    # Select a random high-residual variable from top-k
-    idx = rng.randint(0, len(high_nodes))
-    vi_high = high_nodes[idx]
-
-    # Find checks connected to this high-residual variable
-    checks = sorted(ci for ci in range(m) if H_out[ci, vi_high] != 0)
-    if not checks:
-        return H_out
-
-    # Safety: variable must keep at least degree 1
-    if H_out[:, vi_high].sum() <= 1:
-        return H_out
-
-    # Pick a check to disconnect from
-    ci_remove = checks[rng.randint(0, len(checks))]
-    if H_out[ci_remove].sum() <= 1:
-        return H_out
-
-    H_out[ci_remove, vi_high] = 0.0
-
-    # Try to reconnect to a low-residual variable, preferring low_nodes
-    rewired = False
-    for vi_low in low_nodes:
-        if vi_low == vi_high:
-            continue
-        if H_out[ci_remove, vi_low] != 0.0:
-            continue
-        H_out[ci_remove, vi_low] = 1.0
-        rewired = True
-        break
-
-    if not rewired:
-        # Fallback: try any low-residual variable
-        for vi_low in ranked_low:
-            if vi_low == vi_high:
-                continue
-            if H_out[ci_remove, vi_low] != 0.0:
-                continue
-            H_out[ci_remove, vi_low] = 1.0
-            rewired = True
-            break
-
-    if not rewired:
-        H_out[ci_remove, vi_high] = 1.0  # Restore
-
-    return H_out
-
-
-# -----------------------------------------------------------
-# 9. Absorbing Set Pressure
-# -----------------------------------------------------------
-
-
-def absorbing_set_pressure_mutation(
-    H: np.ndarray,
-    *,
-    seed: int = 0,
-) -> np.ndarray:
-    """Break predicted absorbing-set structure.
-
-    Runs the absorbing-set predictor, identifies the highest-risk
-    candidate set, selects the variable with highest localization
-    within that set, removes one edge safely, and reconnects outside
-    the candidate region.
-
-    Parameters
-    ----------
-    H : np.ndarray
-        Binary parity-check matrix, shape (m, n).
-    seed : int
-        Deterministic seed.
-
-    Returns
-    -------
-    np.ndarray
-        Mutated parity-check matrix with shape preserved.
-    """
-    from qec.analysis.absorbing_sets import AbsorbingSetPredictor
-
-    H_arr = np.asarray(H, dtype=np.float64)
-    m, n = H_arr.shape
-    H_out = H_arr.copy()
-
-    if m == 0 or n == 0:
-        return H_out
-
-    predictor = AbsorbingSetPredictor()
-    result = predictor.predict(H_arr)
-
-    candidates = result["candidate_sets"]
-    if not candidates:
-        return H_out
-
-    # Select highest-risk candidate set (already sorted by risk)
-    best_candidate = candidates[0]
-    candidate_vars = set(best_candidate["variables"])
-
-    if not candidate_vars:
-        return H_out
-
-    # Rank variables in candidate by localization score
-    # Use localized_variables from predictor for ordering
-    localized = result["localized_variables"]
-
-    # Pick variable with highest localization within candidate set
-    target_var = None
-    for vi in localized:
-        if vi in candidate_vars:
-            target_var = vi
-            break
-
-    if target_var is None:
-        # Fallback: first variable in candidate set
-        target_var = best_candidate["variables"][0]
-
-    # Find checks connected to target variable
-    checks = sorted(ci for ci in range(m) if H_out[ci, target_var] != 0)
-    if not checks:
-        return H_out
-
-    # Safety: variable must keep at least degree 1
-    if H_out[:, target_var].sum() <= 1:
-        return H_out
-
-    rng = np.random.RandomState(seed)
-
-    # Pick a check to disconnect from
-    ci_remove = checks[rng.randint(0, len(checks))]
-    if H_out[ci_remove].sum() <= 1:
-        return H_out
-
-    H_out[ci_remove, target_var] = 0.0
-
-    # Try to reconnect to a variable outside the candidate region
-    outside_vars = sorted(
-        vi for vi in range(n)
-        if vi not in candidate_vars and H_out[ci_remove, vi] == 0.0
-    )
-
-    if outside_vars:
-        new_vi = outside_vars[rng.randint(0, len(outside_vars))]
-        H_out[ci_remove, new_vi] = 1.0
-    else:
-        # Fallback: any non-edge in this check row
-        fallback = sorted(
+        # Reconnect to a variable outside the trapping set region
+        outside = sorted(
             vi for vi in range(n)
-            if H_out[ci_remove, vi] == 0.0 and vi != target_var
+            if vi not in ts_vars and H_out[ci_remove, vi] == 0.0
         )
-        if fallback:
-            new_vi = fallback[rng.randint(0, len(fallback))]
+        if outside:
+            new_vi = outside[rng.randint(0, min(5, len(outside)))]
             H_out[ci_remove, new_vi] = 1.0
         else:
-            H_out[ci_remove, target_var] = 1.0  # Restore
-
-    return H_out
-
-
-# -----------------------------------------------------------
-# 10. Residual Cluster Mutation
-# -----------------------------------------------------------
-
-
-def residual_cluster_mutation(
-    H: np.ndarray,
-    *,
-    seed: int = 0,
-    max_cluster_rewires: int = 2,
-) -> np.ndarray:
-    """Coordinated rewire of a high-residual cluster basin.
-
-    Identifies connected clusters of high-residual variables using
-    ``ResidualClusterAnalyzer``, selects the highest-risk cluster,
-    and applies coordinated rewiring to move edges from cluster-
-    interior variables to low-residual variables outside the cluster.
-
-    v11.5 — targets entire unstable subgraphs rather than isolated
-    variables, reducing decoder failure reinforcement.
-
-    Parameters
-    ----------
-    H : np.ndarray
-        Binary parity-check matrix, shape (m, n).
-    seed : int
-        Deterministic seed.
-    max_cluster_rewires : int
-        Maximum number of edge rewires within the cluster (default 2).
-
-    Returns
-    -------
-    np.ndarray
-        Mutated parity-check matrix with shape and edge count preserved.
-    """
-    from qec.analysis.bp_residuals import BPResidualAnalyzer
-    from qec.analysis.residual_clusters import ResidualClusterAnalyzer
-
-    H_arr = np.asarray(H, dtype=np.float64)
-    m, n = H_arr.shape
-    H_out = H_arr.copy()
-
-    if m == 0 or n == 0:
-        return H_out
-
-    # Compute residual map
-    bp_analyzer = BPResidualAnalyzer()
-    bp_seed = _derive_seed(seed, "cluster_bp")
-    bp_result = bp_analyzer.compute_residual_map(H_arr, iterations=10, seed=bp_seed)
-    residual_map = bp_result["residual_map"]
-
-    # Find residual clusters
-    cluster_analyzer = ResidualClusterAnalyzer()
-    cluster_result = cluster_analyzer.find_clusters(
-        H_arr, residual_map=residual_map,
-    )
-
-    clusters = cluster_result["clusters"]
-    if not clusters:
-        return H_out
-
-    # Select highest-risk cluster (already sorted by risk)
-    target_cluster = clusters[0]
-    cluster_vars = set(target_cluster["variables"])
-
-    if not cluster_vars:
-        return H_out
-
-    # Rank variables inside cluster by residual (descending)
-    cluster_ranked = sorted(
-        target_cluster["variables"],
-        key=lambda vi: (-round(residual_map[vi], _ROUND), vi),
-    )
-
-    # Rank variables outside cluster by residual (ascending = stable)
-    outside_ranked = sorted(
-        [vi for vi in range(n) if vi not in cluster_vars],
-        key=lambda vi: (round(residual_map[vi], _ROUND), vi),
-    )
-
-    if not outside_ranked:
-        return H_out
-
-    rng = np.random.RandomState(seed)
-    rewires_done = 0
-
-    for vi_high in cluster_ranked:
-        if rewires_done >= max_cluster_rewires:
-            break
-
-        # Find checks connected to this high-residual variable
-        checks = sorted(ci for ci in range(m) if H_out[ci, vi_high] != 0)
-        if not checks:
-            continue
-
-        # Safety: variable must keep at least degree 1
-        if H_out[:, vi_high].sum() <= 1:
-            continue
-
-        # Pick a check to disconnect from
-        ci_remove = checks[rng.randint(0, len(checks))]
-        if H_out[ci_remove].sum() <= 1:
-            continue
-
-        H_out[ci_remove, vi_high] = 0.0
-
-        # Try to reconnect to a low-residual variable outside the cluster
-        rewired = False
-        for vi_low in outside_ranked:
-            if H_out[ci_remove, vi_low] != 0.0:
-                continue
-            H_out[ci_remove, vi_low] = 1.0
-            rewired = True
-            break
-
-        if not rewired:
-            # Fallback: any non-edge in this check row outside cluster
-            fallback = sorted(
-                vi for vi in range(n)
-                if H_out[ci_remove, vi] == 0.0 and vi != vi_high
+            # Fallback: any non-edge
+            available = sorted(
+                vi for vi in range(n) if H_out[ci_remove, vi] == 0.0
             )
-            if fallback:
-                new_vi = fallback[rng.randint(0, len(fallback))]
-                H_out[ci_remove, new_vi] = 1.0
+            if available:
+                H_out[ci_remove, available[rng.randint(0, len(available))]] = 1.0
             else:
-                H_out[ci_remove, vi_high] = 1.0  # Restore
-                continue
-
-        rewires_done += 1
-
-    return H_out
-
-
-# -----------------------------------------------------------
-# 11. Spectral Localization Mutation
-# -----------------------------------------------------------
-
-
-def spectral_localization_mutation(
-    H: np.ndarray,
-    *,
-    seed: int = 0,
-    max_rewires: int = 1,
-) -> np.ndarray:
-    """Rewire edges associated with high spectral pressure.
-
-    Uses ``SpectralLocalizationAnalyzer`` to compute non-backtracking
-    eigenvector pressure for each variable, then rewires edges from
-    high-pressure variables to low-pressure variables.
-
-    v11.6 — targets structurally fragile edges identified by spectral
-    localization analysis of the non-backtracking operator.
-
-    Parameters
-    ----------
-    H : np.ndarray
-        Binary parity-check matrix, shape (m, n).
-    seed : int
-        Deterministic seed.
-    max_rewires : int
-        Maximum number of edge rewires (default 1, max 2).
-
-    Returns
-    -------
-    np.ndarray
-        Mutated parity-check matrix with shape and edge count preserved.
-    """
-    from qec.analysis.spectral_localization import (
-        SpectralLocalizationAnalyzer,
-    )
-
-    H_arr = np.asarray(H, dtype=np.float64)
-    m, n = H_arr.shape
-    H_out = H_arr.copy()
-
-    if m == 0 or n == 0:
+                H_out[ci_remove, vi_target] = 1.0
         return H_out
-
-    max_rewires = min(max_rewires, 2)
-
-    # Compute spectral pressure
-    analyzer = SpectralLocalizationAnalyzer()
-    result = analyzer.compute_pressure(H_arr)
-    variable_pressure = result["variable_pressure"]
-
-    if result["max_pressure"] < 1e-15:
-        return H_out
-
-    # Rank variables by pressure descending (high pressure = fragile)
-    high_ranked = sorted(
-        range(n),
-        key=lambda vi: (-round(variable_pressure[vi], _ROUND), vi),
-    )
-
-    # Rank variables by pressure ascending (low pressure = stable)
-    low_ranked = sorted(
-        range(n),
-        key=lambda vi: (round(variable_pressure[vi], _ROUND), vi),
-    )
-
-    rng = np.random.RandomState(seed)
-    rewires_done = 0
-
-    for vi_high in high_ranked:
-        if rewires_done >= max_rewires:
-            break
-
-        # Find checks connected to this high-pressure variable
-        checks = sorted(ci for ci in range(m) if H_out[ci, vi_high] != 0)
-        if not checks:
-            continue
-
-        # Safety: variable must keep at least degree 1
-        if H_out[:, vi_high].sum() <= 1:
-            continue
-
-        # Pick a check to disconnect from
-        ci_remove = checks[rng.randint(0, len(checks))]
-        if H_out[ci_remove].sum() <= 1:
-            continue
-
-        H_out[ci_remove, vi_high] = 0.0
-
-        # Try to reconnect to a low-pressure variable
-        rewired = False
-        for vi_low in low_ranked:
-            if vi_low == vi_high:
-                continue
-            if H_out[ci_remove, vi_low] != 0.0:
-                continue
-            H_out[ci_remove, vi_low] = 1.0
-            rewired = True
-            break
-
-        if not rewired:
-            # Fallback: any non-edge in this check row
-            fallback = sorted(
-                vi for vi in range(n)
-                if H_out[ci_remove, vi] == 0.0 and vi != vi_high
-            )
-            if fallback:
-                new_vi = fallback[rng.randint(0, len(fallback))]
-                H_out[ci_remove, new_vi] = 1.0
-            else:
-                H_out[ci_remove, vi_high] = 1.0  # Restore
-                continue
-
-        rewires_done += 1
-
-    return H_out
-
-
-# -----------------------------------------------------------
-# 12. Non-Backtracking Flow Mutation
-# -----------------------------------------------------------
-
-
-def nonbacktracking_flow_mutation(
-    H: np.ndarray,
-    *,
-    seed: int = 0,
-    tension_threshold: float = 0.05,
-) -> np.ndarray:
-    """Constraint-first shear-minimizing mutation via NB flow analysis.
-
-    Uses ``NonBacktrackingFlowAnalyzer`` and ``ConstraintTensionAnalyzer``
-    to detect structural instability flow and apply a deterministic
-    shear-minimizing edge rewire only when constraint tension exceeds
-    the threshold.
-
-    v12.0 — lattice-gated correction: mutation occurs only when
-    structural instability (tension kappa) is significant.
-
-    Parameters
-    ----------
-    H : np.ndarray
-        Binary parity-check matrix, shape (m, n).
-    seed : int
-        Deterministic seed.
-    tension_threshold : float
-        Minimum constraint tension kappa to trigger mutation (default 0.05).
-
-    Returns
-    -------
-    np.ndarray
-        Mutated parity-check matrix with shape and edge count preserved.
-    """
-    from qec.analysis.nonbacktracking_flow import (
-        NonBacktrackingFlowAnalyzer,
-    )
-    from qec.analysis.constraint_tension import (
-        ConstraintTensionAnalyzer,
-    )
-
-    H_arr = np.asarray(H, dtype=np.float64)
-    m, n = H_arr.shape
-    H_out = H_arr.copy()
-
-    if m == 0 or n == 0:
-        return H_out
-
-    # Step 1: Compute flow.
-    flow_analyzer = NonBacktrackingFlowAnalyzer()
-    flow = flow_analyzer.compute_flow(H_arr)
-
-    # Step 2: Compute tension.
-    tension_analyzer = ConstraintTensionAnalyzer()
-    tension_result = tension_analyzer.compute_tension(H_arr, flow=flow)
-    kappa = tension_result["tension"]
-
-    # Step 3: Gate on tension threshold.
-    if kappa < tension_threshold:
-        return H_out
-
-    state_labels = tension_result["state_labels"]
-    variable_flow = flow["variable_flow"]
-
-    # Step 4: Identify highest-flow variable.
-    vi_high = int(np.argmax(variable_flow))
-
-    # Safety: variable must keep at least degree 1.
-    if H_out[:, vi_high].sum() <= 1:
-        return H_out
-
-    # Select a connected check node (first in sorted order for determinism).
-    checks = sorted(ci for ci in range(m) if H_out[ci, vi_high] != 0)
-    if not checks:
-        return H_out
-
-    ci_remove = checks[0]
-
-    # Safety: check must keep at least degree 1.
-    if H_out[ci_remove].sum() <= 1:
-        return H_out
-
-    # Remove edge.
-    H_out[ci_remove, vi_high] = 0.0
-
-    # Step 5: Reconnect to corrective variable.
-    rewired = False
-    for vi_low in range(n):
-        if state_labels[vi_low] != 2:  # Must be corrective
-            continue
-        if H_out[ci_remove, vi_low] != 0.0:  # No duplicate edges
-            continue
-        H_out[ci_remove, vi_low] = 1.0
-        rewired = True
-        break
-
-    if not rewired:
-        # No corrective candidate: restore original edge.
-        H_out[ci_remove, vi_high] = 1.0
 
     return H_out
 
@@ -1373,11 +738,6 @@ _OPERATOR_FUNCTIONS = {
     "expansion_driven_rewire": expansion_driven_rewire,
     "ipr_trapping_pressure": ipr_trapping_pressure_mutation,
     "trapping_set_pressure": trapping_set_pressure_mutation,
-    "residual_guided": residual_guided_mutation,
-    "absorbing_set_pressure": absorbing_set_pressure_mutation,
-    "residual_cluster": residual_cluster_mutation,
-    "spectral_localization": spectral_localization_mutation,
-    "nonbacktracking_flow": nonbacktracking_flow_mutation,
 }
 
 

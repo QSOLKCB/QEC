@@ -1,0 +1,11 @@
+[package]
+name = "qec-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+license = "MPL-2.0"
+publish = false
+description = "Independent sparse GF(2) and Tanner graph reference kernels"
+
+[profile.release]
+overflow-checks = true

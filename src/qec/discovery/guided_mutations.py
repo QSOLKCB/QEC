@@ -693,6 +693,9 @@ def trapping_set_pressure_mutation(
     detector = TrappingSetDetector(max_a=6, max_b=4)
     ts_result = detector.detect(H_arr)
 
+    # A lexicographic prefix favours low-index variables.
+    if not ts_result["complete"]:
+        return H_out
     participation = ts_result["variable_participation"]
     if sum(participation) == 0:
         return H_out
@@ -795,6 +798,9 @@ def residual_guided_mutation(
     """
     from qec.analysis.bp_residuals import BPResidualAnalyzer
 
+    if top_k is not None and top_k <= 0:
+        raise ValueError("top_k must be positive")
+
     H_arr = np.asarray(H, dtype=np.float64)
     m, n = H_arr.shape
     H_out = H_arr.copy()
@@ -886,6 +892,7 @@ def absorbing_set_pressure_mutation(
     H: np.ndarray,
     *,
     seed: int = 0,
+    absorbing_set_max_size: int | None = None,
 ) -> np.ndarray:
     """Break predicted absorbing-set structure.
 
@@ -915,7 +922,7 @@ def absorbing_set_pressure_mutation(
     if m == 0 or n == 0:
         return H_out
 
-    predictor = AbsorbingSetPredictor()
+    predictor = AbsorbingSetPredictor(max_candidate_size=absorbing_set_max_size)
     result = predictor.predict(H_arr)
 
     candidates = result["candidate_sets"]
@@ -960,9 +967,7 @@ def absorbing_set_pressure_mutation(
     if H_out[ci_remove].sum() <= 1:
         return H_out
 
-    H_out[ci_remove, target_var] = 0.0
-
-    # Try to reconnect to a variable outside the candidate region
+    # Only remove the original edge if we can reconnect to a variable outside the candidate region
     outside_vars = sorted(
         vi for vi in range(n)
         if vi not in candidate_vars and H_out[ci_remove, vi] == 0.0
@@ -970,18 +975,8 @@ def absorbing_set_pressure_mutation(
 
     if outside_vars:
         new_vi = outside_vars[rng.randint(0, len(outside_vars))]
+        H_out[ci_remove, target_var] = 0.0
         H_out[ci_remove, new_vi] = 1.0
-    else:
-        # Fallback: any non-edge in this check row
-        fallback = sorted(
-            vi for vi in range(n)
-            if H_out[ci_remove, vi] == 0.0 and vi != target_var
-        )
-        if fallback:
-            new_vi = fallback[rng.randint(0, len(fallback))]
-            H_out[ci_remove, new_vi] = 1.0
-        else:
-            H_out[ci_remove, target_var] = 1.0  # Restore
 
     return H_out
 
@@ -1090,31 +1085,13 @@ def residual_cluster_mutation(
         if H_out[ci_remove].sum() <= 1:
             continue
 
-        H_out[ci_remove, vi_high] = 0.0
-
-        # Try to reconnect to a low-residual variable outside the cluster
-        rewired = False
+        # Move the edge only when an outside target is available.
         for vi_low in outside_ranked:
-            if H_out[ci_remove, vi_low] != 0.0:
-                continue
-            H_out[ci_remove, vi_low] = 1.0
-            rewired = True
-            break
-
-        if not rewired:
-            # Fallback: any non-edge in this check row outside cluster
-            fallback = sorted(
-                vi for vi in range(n)
-                if H_out[ci_remove, vi] == 0.0 and vi != vi_high
-            )
-            if fallback:
-                new_vi = fallback[rng.randint(0, len(fallback))]
-                H_out[ci_remove, new_vi] = 1.0
-            else:
-                H_out[ci_remove, vi_high] = 1.0  # Restore
-                continue
-
-        rewires_done += 1
+            if H_out[ci_remove, vi_low] == 0.0:
+                H_out[ci_remove, vi_high] = 0.0
+                H_out[ci_remove, vi_low] = 1.0
+                rewires_done += 1
+                break
 
     return H_out
 
@@ -1387,6 +1364,7 @@ def apply_guided_mutation(
     operator: str | None = None,
     generation: int = 0,
     seed: int = 0,
+    absorbing_set_max_size: int | None = None,
 ) -> np.ndarray:
     """Apply a guided mutation operator.
 
@@ -1414,4 +1392,6 @@ def apply_guided_mutation(
         raise ValueError(f"Unknown guided mutation operator: {operator}")
 
     H_arr = np.asarray(H, dtype=np.float64)
+    if operator == "absorbing_set_pressure" and absorbing_set_max_size is not None:
+        return fn(H_arr, seed=seed, absorbing_set_max_size=absorbing_set_max_size)
     return fn(H_arr, seed=seed)

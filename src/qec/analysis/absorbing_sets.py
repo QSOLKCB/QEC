@@ -37,15 +37,22 @@ class AbsorbingSetPredictor:
         Maximum cycle length to enumerate (default 6).
     max_cycles : int
         Maximum number of cycles to enumerate (default 10000).
+    max_candidate_size : int or None
+        Maximum variables per merged candidate, independent of cycle length.
     """
 
     def __init__(
         self,
         max_cycle_length: int = _MAX_CYCLE_LENGTH,
         max_cycles: int = _MAX_CYCLE_ENUM,
+        *,
+        max_candidate_size: int | None = None,
     ) -> None:
         self.max_cycle_length = max_cycle_length
         self.max_cycles = max_cycles
+        if max_candidate_size is not None and max_candidate_size < 1:
+            raise ValueError("max_candidate_size must be positive")
+        self.max_candidate_size = max_candidate_size
 
     def predict(self, H: np.ndarray) -> dict[str, Any]:
         """Predict absorbing-set risk for a parity-check matrix.
@@ -256,7 +263,8 @@ class AbsorbingSetPredictor:
                 for vi in unique_cycles[cyc_idx]:
                     var_set.add(vi)
 
-            candidates.append(var_set)
+            if self.max_candidate_size is None or len(var_set) <= self.max_candidate_size:
+                candidates.append(var_set)
 
         return candidates
 

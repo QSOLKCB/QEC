@@ -8,8 +8,9 @@ Covers:
   - composite score includes decoder-aware components
 """
 
+from unittest.mock import patch
+
 import numpy as np
-import pytest
 
 from qec.fitness.fitness_engine import FitnessEngine
 
@@ -156,3 +157,69 @@ class TestDecoderAwareFitness:
         assert metrics["trapping_set_penalty"] >= 0.0
         assert metrics["jacobian_instability_penalty"] >= 0.0
         assert metrics["jacobian_spectral_radius_est"] >= 0.0
+
+    def test_custom_weights_only_score_explicit_components(self):
+        H = _make_small_ldpc()
+        empty = FitnessEngine(weights={}, decoder_aware=True, bp_trials=1).evaluate(H)
+        assert empty["components"] == {}
+        assert empty["composite"] == 0.0
+        for key in ("girth", "bp_stability_score", "jacobian_stability"):
+            result = FitnessEngine(
+                weights={key: 2.0}, decoder_aware=True, bp_trials=1,
+            ).evaluate(H)
+            expected = 2.0 * result["metrics"][key]
+            assert result["components"] == {key: expected}
+            assert result["composite"] == expected
+
+    def test_legacy_seed_and_metric_keys(self):
+        engine = FitnessEngine(decoder_aware=True, bp_trials=2, seed=73, bp_seed=0)
+        metrics = engine.evaluate(_make_small_ldpc())["metrics"]
+        assert engine._bp_probe.seed == 0
+        for key in ("divergence_rate", "stagnation_rate", "oscillation_score"):
+            assert metrics["bp_" + key] == metrics[key]
+        rho = metrics["jacobian_spectral_radius_est"]
+        assert metrics["jacobian_spectral_radius"] == rho
+        assert metrics["jacobian_stability"] == max(0.0, 1.0 - rho)
+
+    def test_partial_trapping_set_counts_are_observable_but_not_scored(self):
+        from qec.analysis.trapping_sets import TrappingSetDetector
+
+        engine = FitnessEngine(decoder_aware=True, bp_trials=1)
+        engine._trapping_detector = TrappingSetDetector(budget=1)
+        result = engine.evaluate(_make_small_ldpc())
+        metrics = result["metrics"]
+        assert metrics["trapping_set_total"] == metrics["trapping_set_evaluated"] == 1
+        assert not metrics["trapping_set_complete"]
+        assert result["components"]["trapping_set_penalty"] == 0
+
+    def test_cli_limits_candidate_size_and_can_disable_risk(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from qec.analysis.absorbing_sets import AbsorbingSetPredictor
+        from qec.discovery import run_discovery
+
+        H = _make_small_ldpc()
+        # All eight variables belong to a single merged cycle cluster.
+        def evaluate(engine, spec):
+            result = engine._fitness_engine.evaluate(H)
+            return {"best": dict(result, code_id="fixture", fitness=result["composite"]), "best_H": None,
+                    "elite_history": [], "generation_summaries": []}
+
+        def run(size, *options):
+            with TemporaryDirectory() as folder:
+                db = Path(folder) / "archive.db"
+                argv = ["discover", "--archive-path", str(db), "--bp-trials", "1",
+                        "--absorbing-set-max-size", str(size), *options]
+                with patch("sys.argv", argv), patch.object(run_discovery.DiscoveryEngine, "run", evaluate):
+                    run_discovery.main()
+                summary = json.loads((db.parent / "archive_summary.json").read_text())
+                assert summary["config"]["absorbing_set_max_size"] == size
+                return summary["best"]
+
+        assert run(8)["metrics"]["absorbing_set_risk"] > 0.0
+        assert run(7)["metrics"]["num_candidate_absorbing_sets"] == 0
+        with patch.object(AbsorbingSetPredictor, "predict", side_effect=AssertionError):
+            disabled = run(8, "--disable-absorbing-set-risk")
+        assert disabled["components"]["absorbing_set_risk"] == 0.0

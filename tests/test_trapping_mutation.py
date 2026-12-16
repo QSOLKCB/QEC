@@ -9,10 +9,15 @@ Covers:
   - operator registration in guided mutation framework
 """
 
+import unittest
+from unittest.mock import patch
+
 import numpy as np
-import pytest
 
 from qec.discovery.guided_mutations import (
+    absorbing_set_pressure_mutation,
+    residual_cluster_mutation,
+    residual_guided_mutation,
     trapping_set_pressure_mutation,
     apply_guided_mutation,
     _OPERATORS,
@@ -98,16 +103,49 @@ class TestOperatorRegistration:
             H, operator="trapping_set_pressure", seed=42,
         )
 
-        assert H_out.shape == H.shape
-        unique_vals = set(np.unique(H_out))
-        assert unique_vals <= {0.0, 1.0}
+        direct = trapping_set_pressure_mutation(H, seed=42)
+        assert not np.array_equal(direct, H)
+        np.testing.assert_array_equal(H_out, direct)
 
     def test_schedule_includes_trapping_set_pressure(self):
-        """The round-robin schedule should eventually select the new operator."""
-        found = False
-        for gen in range(len(_OPERATORS)):
-            selected = _OPERATORS[gen % len(_OPERATORS)]
-            if selected == "trapping_set_pressure":
-                found = True
-                break
-        assert found
+        from qec.discovery.population_engine import DiscoveryEngine
+
+        engine = DiscoveryEngine(seed=42)
+        engine._spec = {}
+        parent = {"H": _make_small_ldpc(), "code_id": "parent"}
+        selected = []
+        for generation in range(1, len(_OPERATORS) + 1):
+            engine._generation = generation
+            children = engine.apply_mutations([parent], gen_seed=42)
+            selected.extend(child["operator"] for child in children)
+        assert selected.count("trapping_set_pressure") == 1
+
+
+def test_invalid_top_k():
+    for k in (0, -1):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "top_k"):
+            residual_guided_mutation(_make_small_ldpc(), top_k=k)
+
+
+def test_partial_participation_does_not_drive_rewiring():
+    from qec.analysis.trapping_sets import TrappingSetDetector
+
+    H = _make_small_ldpc()
+    prefix = TrappingSetDetector(budget=1).detect(H)
+    assert not prefix["complete"] and prefix["total"] == 1
+    with patch.object(TrappingSetDetector, "detect", return_value=prefix):
+        np.testing.assert_array_equal(trapping_set_pressure_mutation(H, seed=42), H)
+
+
+def test_no_in_region_fallback_when_outside_is_full():
+    from qec.analysis.absorbing_sets import AbsorbingSetPredictor
+    from qec.analysis.residual_clusters import ResidualClusterAnalyzer
+
+    # Both rows already touch the only outside variable (2).
+    H = np.array([[1, 0, 1], [1, 0, 1]], dtype=float)
+    region = [{"variables": [0, 1]}]
+    prediction = {"candidate_sets": region, "localized_variables": [0]}
+    with patch.object(AbsorbingSetPredictor, "predict", return_value=prediction):
+        np.testing.assert_array_equal(absorbing_set_pressure_mutation(H), H)
+    with patch.object(ResidualClusterAnalyzer, "find_clusters", return_value={"clusters": region}):
+        np.testing.assert_array_equal(residual_cluster_mutation(H), H)

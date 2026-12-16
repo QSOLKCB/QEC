@@ -58,7 +58,13 @@ class FitnessEngine:
     ----------
     weights : dict[str, float] or None
         Optional custom weights for fitness components.
-        Default weights are used if not provided.
+        Only supplied components are scored, including for an empty mapping.
+    bp_seed : int or None
+        Legacy override for the probe seed. The Jacobian still uses seed.
+    absorbing_set_max_size : int or None
+        Maximum number of variables in an absorbing-set candidate.
+    disable_absorbing_set_risk : bool
+        Skip risk prediction and its contribution to fitness.
     """
 
     def __init__(
@@ -68,19 +74,32 @@ class FitnessEngine:
         bp_trials: int = 50,
         bp_iterations: int = 10,
         seed: int = 42,
+        *,
+        bp_seed: int | None = None,
+        absorbing_set_max_size: int | None = None,
+        disable_absorbing_set_risk: bool = False,
     ) -> None:
-        self._weights = weights or {
+        self._weights = dict(weights) if weights is not None else {
             "girth": 3.0,
             "nbt_spectral_radius": -2.0,
             "ace_variance": -1.5,
             "expansion": 2.0,
             "cycle_density": -1.0,
             "sparsity": 0.5,
+            "bp_stability": 2.0,
+            "trapping_set_penalty": -3.0,
+            "jacobian_instability_penalty": -1.5,
+            "bethe_hessian_stability": 1.5,
+            "absorbing_set_risk": -2.0,
+            "twisted_cycle_fraction": -1.0,
         }
         self._decoder_aware = decoder_aware
         self._bp_trials = bp_trials
         self._bp_iterations = bp_iterations
         self._seed = seed
+        self._bp_seed = seed if bp_seed is None else bp_seed
+        self._absorbing_set_max_size = absorbing_set_max_size
+        self._disable_absorbing_set_risk = disable_absorbing_set_risk
         self._cache: dict[str, dict[str, Any]] = {}
 
         # Lazy-initialize decoder-aware components
@@ -116,7 +135,7 @@ class FitnessEngine:
             metrics.update(da_metrics)
 
         components = self._compute_components(metrics)
-        composite = sum(components.values())
+        composite = sum(components.values(), 0.0)
 
         result = {
             "composite": round(composite, _ROUND),
@@ -192,7 +211,7 @@ class FitnessEngine:
             self._bp_probe = BPStabilityProbe(
                 trials=self._bp_trials,
                 iterations=self._bp_iterations,
-                seed=self._seed,
+                seed=self._bp_seed,
             )
 
         ts_result = self._trapping_detector.detect(H)
@@ -204,8 +223,16 @@ class FitnessEngine:
         bh_result = bh_analyzer.compute_bethe_hessian_stability(H)
 
         # Absorbing-set prediction (v11.3)
-        abs_predictor = AbsorbingSetPredictor()
-        abs_result = abs_predictor.predict(H)
+        if self._disable_absorbing_set_risk:
+            abs_result = {
+                "absorbing_set_risk": 0.0,
+                "num_candidate_absorbing_sets": 0,
+                "min_candidate_size": 0,
+            }
+        else:
+            abs_result = AbsorbingSetPredictor(
+                max_candidate_size=self._absorbing_set_max_size,
+            ).predict(H)
 
         # Cycle topology (v11.3)
         ct_analyzer = CycleTopologyAnalyzer()
@@ -215,7 +242,8 @@ class FitnessEngine:
         total_ts = ts_result["total"]
         min_size = ts_result["min_size"]
         n = H.shape[1]
-        if n > 0 and total_ts > 0:
+        # Partial prefixes are lower bounds and must not drive selection.
+        if ts_result["complete"] and n > 0 and total_ts > 0:
             trapping_set_penalty = total_ts / n * (1.0 / max(min_size, 1))
         else:
             trapping_set_penalty = 0.0
@@ -225,6 +253,8 @@ class FitnessEngine:
         jacobian_instability_penalty = max(0.0, jac_rho - 1.0)
 
         return {
+            "trapping_set_complete": ts_result["complete"],
+            "trapping_set_evaluated": ts_result["evaluated"],
             "trapping_set_total": total_ts,
             "trapping_set_min_size": min_size,
             "trapping_set_penalty": trapping_set_penalty,
@@ -232,6 +262,12 @@ class FitnessEngine:
             "divergence_rate": bp_result["divergence_rate"],
             "stagnation_rate": bp_result["stagnation_rate"],
             "oscillation_score": bp_result["oscillation_score"],
+            # Compatibility with the original decoder-aware metrics.
+            "bp_divergence_rate": bp_result["divergence_rate"],
+            "bp_stagnation_rate": bp_result["stagnation_rate"],
+            "bp_oscillation_score": bp_result["oscillation_score"],
+            "jacobian_spectral_radius": jac_rho,
+            "jacobian_stability": max(0.0, 1.0 - jac_rho),
             "jacobian_spectral_radius_est": jac_rho,
             "jacobian_instability_penalty": jacobian_instability_penalty,
             "bethe_hessian_min_eigenvalue": bh_result["bethe_hessian_min_eigenvalue"],
@@ -244,36 +280,25 @@ class FitnessEngine:
 
     def _compute_components(self, metrics: dict[str, Any]) -> dict[str, float]:
         """Compute weighted component scores from metrics."""
-        w = self._weights
-
-        components = {
-            "girth": w.get("girth", 0.0) * float(metrics["girth"]),
-            "nbt_spectral_radius": w.get("nbt_spectral_radius", 0.0) * metrics["nbt_spectral_radius"],
-            "ace_variance": w.get("ace_variance", 0.0) * metrics["ace_variance"],
-            "expansion": w.get("expansion", 0.0) * metrics["expansion"],
-            "cycle_density": w.get("cycle_density", 0.0) * metrics["cycle_density"],
-            "sparsity": w.get("sparsity", 0.0) * metrics["sparsity"],
-        }
-
+        # Keep a fixed reduction order, independent of the input mapping.
+        keys = [
+            "girth", "nbt_spectral_radius", "ace_variance", "expansion",
+            "cycle_density", "sparsity",
+        ]
         if self._decoder_aware:
-            # Decoder-aware components
-            bp_score = metrics.get("bp_stability_score", 1.0)
-            ts_penalty = metrics.get("trapping_set_penalty", 0.0)
-            jac_penalty = metrics.get("jacobian_instability_penalty", 0.0)
-            bh_stability = metrics.get("bethe_hessian_stability_score", 0.0)
-
-            components["bp_stability"] = w.get("bp_stability", 2.0) * bp_score
-            components["trapping_set_penalty"] = w.get("trapping_set_penalty", -3.0) * ts_penalty
-            components["jacobian_instability_penalty"] = w.get("jacobian_instability_penalty", -1.5) * jac_penalty
-            components["bethe_hessian_stability"] = w.get("bethe_hessian_stability", 1.5) * bh_stability
-
-            # v11.3 absorbing-set and cycle topology components
-            abs_risk = metrics.get("absorbing_set_risk", 0.0)
-            twisted_frac = metrics.get("twisted_cycle_fraction", 0.0)
-            components["absorbing_set_risk"] = w.get("absorbing_set_risk", -2.0) * abs_risk
-            components["twisted_cycle_fraction"] = w.get("twisted_cycle_fraction", -1.0) * twisted_frac
-
-        return components
+            keys.extend([
+                "bp_stability", "trapping_set_penalty", "jacobian_instability_penalty",
+                "bethe_hessian_stability", "absorbing_set_risk", "twisted_cycle_fraction",
+                "bp_stability_score", "jacobian_stability",
+            ])
+        sources = {
+            "bp_stability": "bp_stability_score",
+            "bethe_hessian_stability": "bethe_hessian_stability_score",
+        }
+        return {
+            key: self._weights[key] * float(metrics[sources.get(key, key)])
+            for key in keys if key in self._weights
+        }
 
     def clear_cache(self) -> None:
         """Clear the fitness evaluation cache."""

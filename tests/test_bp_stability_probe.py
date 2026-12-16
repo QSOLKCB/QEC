@@ -9,8 +9,9 @@ Covers:
   - Jacobian spectral radius estimation
 """
 
+from unittest.mock import patch
+
 import numpy as np
-import pytest
 
 from qec.decoder.stability_probe import BPStabilityProbe, estimate_bp_instability
 
@@ -55,7 +56,36 @@ class TestBPStabilityProbe:
         assert 0.0 <= result["divergence_rate"] <= 1.0
         assert 0.0 <= result["stagnation_rate"] <= 1.0
         assert result["oscillation_score"] >= 0.0
-        assert result["average_iterations"] >= 0.0
+        assert result["average_iterations"] == 1.0
+
+    def test_degree_one_check_does_not_force_infinite_decision(self):
+        probe = BPStabilityProbe(iterations=3)
+        # Positive LLR conflicts with the requested syndrome. A degree-one
+        # check has no peer message and must leave the decision finite.
+        result = probe._run_min_sum(
+            np.ones((1, 1)), 1, 1, np.ones(1), np.array([2.0]), [[0]], [[0]],
+        )
+        assert result == (False, 3, 0.0, False)
+
+    def test_cutoff_is_distinct_from_exhausting_iterations(self):
+        H = np.ones((1, 2))
+        for limit in (1, 3):
+            probe = BPStabilityProbe(trials=3, iterations=limit)
+            # Equal LLRs cancel for an odd syndrome. Only the large pair
+            # exceeds the magnitude cutoff, including on the last iteration.
+            def trial(llr):
+                return probe._run_min_sum(
+                    H, 1, 2, np.ones(1), np.full(2, llr), [[0, 1]], [[0], [0]],
+                )
+            stalled = trial(2.0)
+            runaway = trial(2e6)
+            assert stalled == (False, limit, 0.0, False)
+            assert runaway == (False, 1, 0.0, True)
+            with patch.object(probe, "_run_min_sum", side_effect=[stalled, stalled, runaway]) as run:
+                result = probe.probe(H)
+            assert run.call_count == 3
+            assert result["stagnation_rate"] == round(2 / 3, 12)
+            assert result["divergence_rate"] == round(1 / 3, 12)
 
     def test_trials_zero(self):
         H = _make_small_ldpc()
@@ -124,8 +154,7 @@ class TestEstimateBPInstability:
 
         assert result["jacobian_spectral_radius_est"] == 0.0
 
-    def test_nonnegative(self):
-        H = _make_small_ldpc()
-        result = estimate_bp_instability(H, seed=42)
-
-        assert result["jacobian_spectral_radius_est"] >= 0.0
+    def test_unit_radius_on_four_cycle(self):
+        # Every directed edge has one predecessor, so J is a permutation.
+        result = estimate_bp_instability(np.ones((2, 2)), seed=42)
+        assert result["jacobian_spectral_radius_est"] == 1.0

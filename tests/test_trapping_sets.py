@@ -9,8 +9,9 @@ Covers:
   - runtime safety bound for larger matrices
 """
 
+import unittest
+
 import numpy as np
-import pytest
 
 from qec.analysis.trapping_sets import TrappingSetDetector
 
@@ -80,9 +81,9 @@ class TestTrappingSetDetector:
         detector = TrappingSetDetector()
         result = detector.detect(H)
 
-        assert isinstance(result["total"], int)
-        assert result["total"] >= 0
-        assert len(result["variable_participation"]) == 4
+        assert result["total"] == 15
+        assert result["counts"] == {(1, 1): 4, (2, 2): 6, (3, 3): 4, (4, 4): 1}
+        assert result["variable_participation"] == [8, 8, 8, 8]
 
     def test_counts_keys_are_tuples(self):
         H = _make_small_ldpc()
@@ -99,16 +100,19 @@ class TestTrappingSetDetector:
             assert 0 <= b <= 4
 
     def test_budget_limits_runtime(self):
-        """With a small budget, detection stops early."""
-        H = _make_small_ldpc()
-        detector_small = TrappingSetDetector(budget=10)
-        result_small = detector_small.detect(H)
+        H = np.eye(4)
+        for budget in (0, 1, 10, 14, 15, 16):
+            result = TrappingSetDetector(budget=budget).detect(H)
+            assert result["total"] == result["evaluated"] == min(15, budget)
+            assert result["complete"] is (budget >= 15)
+        assert TrappingSetDetector(budget=0).detect(np.empty((0, 0)))["complete"]
+        with unittest.TestCase().assertRaisesRegex(ValueError, "budget"):
+            TrappingSetDetector(budget=-1)
 
-        detector_large = TrappingSetDetector(budget=500_000)
-        result_large = detector_large.detect(H)
-
-        # Small budget may find fewer or equal trapping sets
-        assert result_small["total"] <= result_large["total"]
+    def test_package_export(self):
+        from qec import analysis
+        assert "TrappingSetDetector" in analysis.__all__
+        assert analysis.TrappingSetDetector is TrappingSetDetector
 
     def test_participation_nonnegative(self):
         H = _make_small_ldpc()

@@ -119,3 +119,29 @@ impl Matrix {
         Ok(None)
     }
 }
+
+mod css;
+mod tanner;
+pub use css::{CssCode, CssSyndrome, LogicalPair};
+pub use tanner::{TannerProfile, TannerSpec};
+
+/// Bounds shared with the binary CSS presentation experiment.
+pub const MAX_QUBITS: usize = 256;
+pub const MAX_CHECKS: usize = 128;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConstructionError {
+    Matrix(Error),
+    Dimensions,
+    Degrees,
+    Order,
+    Placement { variable: usize },
+    NonCommuting { x_row: usize, z_row: usize },
+    Rank,
+}
+
+impl From<Error> for ConstructionError {
+    fn from(err: Error) -> Self {
+        Self::Matrix(err)
+    }
+}

@@ -56,7 +56,8 @@ class ReceiptTests(unittest.TestCase):
     def test_replay_never_executes_reference_modules(self):
         def forbid_reference(frame, event, arg):
             if event == "call" and frame.f_code.co_filename.endswith((
-                    "stability_probe.py", "trapping_sets.py")):
+                    "stability_probe.py", "trapping_sets.py",
+                    "deterministic_construction.py", "css_equivalence.py")):
                 raise AssertionError("receipt executed reference code")
 
         previous = sys.getprofile()

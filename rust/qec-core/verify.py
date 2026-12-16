@@ -12,6 +12,8 @@ import tempfile
 
 import numpy as np
 
+import construction_cases
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -22,13 +24,19 @@ REFERENCE = {
 }
 
 
+CONSTRUCTION_SOURCES = {
+    "src/qec/generation/deterministic_construction.py": "d0dc3bde33ae2e927bb5ba13445e26182e5230afc13e96210ab899046aac97b9",
+    "src/qec/experiments/css_equivalence.py": "75563a1382cf3ee75f1614c6e8aad514d6172f80d12bfd137248134622f7390d",
+}
+
+
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
 def check_sources():
     # Identity check only. Never evaluate Python reference code in a receipt.
-    for path, digest in REFERENCE.items():
+    for path, digest in {**REFERENCE, **CONSTRUCTION_SOURCES}.items():
         if sha256((ROOT / path).read_bytes()).hexdigest() != digest:
             raise ValueError(f"reference drift: {path}")
 
@@ -75,11 +83,15 @@ def encode(record):
     return " ".join(map(str, fields))
 
 
+CONSTRUCTION_SHA256 = "3ccf0f58279a65b125da12e5e17b6eddc916ff1e5cfa7153c366da9ac41345b5"
 BASELINE_SHA256 = "e63536aa97f8014feb0c677e55431176a62c1d4dfe5414a2ac8462df78c34563"
 
 
 def read_inputs(root):
-    paths = [root / name for name in ("Cargo.toml", "Cargo.lock", "verify.py", "reference.json")]
+    paths = [root / name for name in (
+        "Cargo.toml", "Cargo.lock", "verify.py", "reference.json",
+        "construction_cases.py", "construction.json",
+    )]
     for folder in ("src", "tests"):
         paths.extend(p for p in sorted((root / folder).rglob("*")) if p.is_file())
     for extra in ("build.rs", ".cargo", "benches", "examples"):
@@ -96,6 +108,8 @@ def snapshot():
     hashes = {name: sha256(data).hexdigest() for name, data in inputs.items()}
     if hashes["reference.json"] != BASELINE_SHA256:
         raise ValueError("reference corpus drift")
+    if hashes["construction.json"] != CONSTRUCTION_SHA256:
+        raise ValueError("construction corpus drift")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name, data in inputs.items():
@@ -127,6 +141,28 @@ def valid_output(root, stream):
     return result.stdout
 
 
+def construction_run(root, stream):
+    return subprocess.run(["./target/release/qec-core", "construct"], cwd=root, input=stream,
+                          capture_output=True, timeout=90, shell=False)
+
+
+def verify_construction(root):
+    reference = json.loads((root / "construction.json").read_bytes())
+    requests = construction_cases.stream()
+    if sha256(requests).hexdigest() != reference["input_sha256"]:
+        raise ValueError("construction input drift")
+    for _ in range(2):
+        run = construction_run(root, requests)
+        if run.returncode or run.stderr or sha256(run.stdout).hexdigest() != reference["output_sha256"]:
+            raise ValueError(f"construction replay mismatch: {run.stderr[:120]!r}")
+    for row in construction_cases.INVALID:
+        run = construction_run(root, row + b"\n")
+        if (run.returncode, run.stdout, run.stderr) != (2, b"", b"INVALID_INPUT\n"):
+            raise ValueError(f"unexpected construction acceptance: {row[-80:]!r}")
+    return {"reference": reference, "invalid_cases": len(construction_cases.INVALID),
+            "mismatches": 0, "replays": 2}
+
+
 def verify():
     check_sources()
     with snapshot() as (root, hashes, baseline):
@@ -134,6 +170,7 @@ def verify():
         if sha256(stream).hexdigest() != baseline["input_sha256"]:
             raise ValueError("reference input drift")
         build(root)
+        construction = verify_construction(root)
         output = valid_output(root, stream)
         if sha256(output).hexdigest() != baseline["output_sha256"]:
             raise ValueError("reference output mismatch")
@@ -152,7 +189,8 @@ def verify():
             if (result.returncode, result.stdout, result.stderr) != (2, b"", b"INVALID_INPUT\n"):
                 raise ValueError(f"unexpected rejection behaviour for {row[-80:]!r}")
     check_sources()
-    proof = {"schema": "qrs.parity.v1", "reference": baseline, "replays": 2,
+    proof = {"schema": "qrs.parity.v2", "construction": construction,
+             "reference": baseline, "replays": 2,
              "invalid_cases": len(invalid), "mismatches": 0, "files": hashes}
     return {**proof, "sha256": sha256(canonical(proof)).hexdigest()}
 

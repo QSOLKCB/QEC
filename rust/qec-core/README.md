@@ -87,8 +87,80 @@ total, sorted (a,b,count) triples, participation vector, trial outcome
 
 ## Scope
 
-The CSS check tests commutation only. The BP trial consumes explicit LLRs
+The original batch CSS check tests commutation only. The BP trial consumes explicit LLRs
 and a syndrome, without porting the Python RNG or its aggregate scoring.
 The discovery engine, production BP decoder, QEC-ADA comparison and performance
 qualification remain separate work. Results do not establish physical fault
 tolerance or authorize changing the active Python backend.
+
+## QRS-002 — Tanner graph and CSS construction
+
+The original no-argument protocol is unchanged. Use the same offline commands
+above for the combined suite. To run construction from the repository root:
+
+```sh
+printf '%s\n' 'T 4 6 2 3' 'S 0000000 0000000' | cargo run -q --offline --locked --manifest-path rust/qec-core/Cargo.toml -- construct
+```
+
+Expected stdout:
+
+```text
+101010100101011001010110|0
+7|3|101010101100110001111|3|101010101100110001111|3|3|1|000|000
+```
+
+| Record | Meaning |
+| --- | --- |
+| `T m n dv dc` | Regular graph, m checks and n variables with variable degree dv and check degree dc |
+| `C n mx Hx mz Hz x z` | Validate supplied binary CSS checks with n columns |
+| `P ma na A mb nb B x z` | Hypergraph product of two nonempty binary check matrices |
+| `R side x z` | Periodic square toric code, side 2 through 11 |
+| `S x z` | Seven-qubit Steane code, Hamming columns 1 through 7, low bit first |
+
+Matrices use row-major binary digits. A dash denotes an empty sector or
+syndrome. Supply separate binary Pauli components x and z, each of length n
+for the resulting code. A simultaneous 1 on a site represents Y up to phase.
+Construction accepts up to 131,072 bytes per line, including the newline,
+with the same 16 MiB output bound and whole-batch rejection as the base CLI.
+
+T returns the matrix and undirected four-cycle count, separated by a pipe.
+Other records return `n|mx|Hx|mz|Hz|rank_x|rank_z|k|Hx*z|Hz*x`.
+The bounded domain is 1–256 qubits and 0–128 rows per check sector.
+Regular graphs require at least one check. Zero degrees are permitted together.
+Both product factors must have positive dimensions. For A of size ma × na
+and B of size mb × nb the result has na·nb + ma·mb qubits, ma·nb X checks
+and na·mb Z checks. The bounds apply before allocating the product.
+
+### Library contracts
+
+- `TannerSpec::build` follows QEC's natural-order greedy score and lowest-ID
+  tie break. `build_ordered` accepts a variable permutation. Degree violations
+  and incomplete placement return errors. `check` validates an existing graph.
+  `Matrix::tanner_profile` reports both degree vectors and four-cycles.
+- `CssCode::new` checks dimensions and returns the first noncommuting row pair
+  in lexicographic order. Repeated generators, empty sectors and k=0 are
+  valid. Exact packed GF(2) elimination computes k = n − rank(Hx) − rank(Hz).
+  A zero syndrome alone does not establish that an error is a stabilizer.
+- `CssCode::logicals` returns k paired logical representatives. Choose disjoint
+  pivot columns for the X and Z row spaces. For each unused column, set that
+  bit in both representatives and use opposite-sector pivots to clear their
+  syndromes. Only the free columns overlap across sectors, giving the identity
+  matrix of X/Z pairings. The representatives need not be minimum weight.
+- `hypergraph_product`, `toric` and `steane` all call the same validator.
+  This implementation covers unsigned binary CSS. Nonbinary protograph lifts,
+  distance certification, error recovery and physical control remain separate.
+
+### Evidence
+
+The live Python check uses the pinned QEC deterministic constructor, CSS
+parameter and syndrome functions, and independent NumPy Kronecker products.
+The QRS-002 transcript covers 304 regular graphs, 572 supplied CSS pairs,
+1,024 rectangular products, 10 tori and all 16,384 Steane Pauli inputs.
+Native tests check 4,096 small sector pairs including every commutation
+failure, cross-word pivots, paired logicals and degree constraints.
+Sixteen invalid construction batches must fail without output.
+
+The combined `qrs.parity.v2` receipt retains the original `reference.json`
+and binds the new `construction.json`, generator and crate sources. Replay
+each historical v1 receipt at its original commit. Use a fresh output path
+for v2. Neither receipt operation executes the Python reference algorithms.

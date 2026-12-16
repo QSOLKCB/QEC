@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MPL-2.0
+name: QEC Across Languages
+on:
+  pull_request:
+    paths:
+      - 'rust/qec-core/**'
+      - 'src/qec/analysis/trapping_sets.py'
+      - 'src/qec/decoder/stability_probe.py'
+      - '.github/workflows/qec-rust.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    name: Rust and Python differential replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record compiler and install the reference dependency
+        run: |
+          git rev-parse HEAD
+          rustc --version --verbose
+          cargo --version
+          python -m pip install numpy==2.3.5
+      - name: Compare the live Python probes and Rust outside receipt handling
+        run: python rust/qec-core/check_reference.py
+      - name: Check isolation, source drift and atomic publication
+        run: python rust/qec-core/verify_tests.py -v
+      - name: Compile offline and replay against the frozen transcript digest
+        run: |
+          python rust/qec-core/verify.py --receipt "$RUNNER_TEMP/parity.json"
+          python rust/qec-core/verify.py --check "$RUNNER_TEMP/parity.json"

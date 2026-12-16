@@ -3,9 +3,9 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -78,12 +78,12 @@ class ReceiptTests(unittest.TestCase):
         def run(args, *, input=None, **kwargs):
             if input is None:
                 self.assertEqual(args[0], "cargo")
-                return CompletedProcess(args, 0)
+                return None
             manifest = construction if args[-1] == "construct" else base
             if sha256(input).hexdigest() != manifest["input_sha256"]:
-                return CompletedProcess(args, 2, b"", b"INVALID_INPUT\n")
+                return SimpleNamespace(returncode=2, stdout=b"", stderr=b"INVALID_INPUT\n")
             reply = b"construction" if args[-1] == "construct" else b"base"
-            return CompletedProcess(args, 0, reply, b"")
+            return SimpleNamespace(returncode=0, stdout=reply, stderr=b"")
 
         previous = sys.getprofile()
         try:

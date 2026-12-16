@@ -1,8 +1,11 @@
 """Receipt boundary tests. Run with python rust/qec-core/verify_tests.py."""
+from contextlib import nullcontext
 from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -60,15 +63,39 @@ class ReceiptTests(unittest.TestCase):
                     "deterministic_construction.py", "css_equivalence.py")):
                 raise AssertionError("receipt executed reference code")
 
+        # Use the real input digests, with tiny synthetic Rust replies in a
+        # test-only snapshot. Both generators and both replay loops must run.
+        def fixture(name, reply):
+            manifest = json.loads((verify.HERE / name).read_bytes())
+            manifest["output_sha256"] = sha256(reply).hexdigest()
+            return manifest
+
+        base = fixture("reference.json", b"base")
+        construction = fixture("construction.json", b"construction")
+        (self.dir / "construction.json").write_bytes(verify.canonical(construction))
+        snapshot = nullcontext((self.dir, {}, base))
+
+        def run(args, *, input=None, **kwargs):
+            if input is None:
+                self.assertEqual(args[0], "cargo")
+                return None
+            manifest = construction if args[-1] == "construct" else base
+            if sha256(input).hexdigest() != manifest["input_sha256"]:
+                return SimpleNamespace(returncode=2, stdout=b"", stderr=b"INVALID_INPUT\n")
+            reply = b"construction" if args[-1] == "construct" else b"base"
+            return SimpleNamespace(returncode=0, stdout=reply, stderr=b"")
+
         previous = sys.getprofile()
         try:
             sys.setprofile(forbid_reference)
-            # Stop just before Cargo. The guard covers input generation.
-            with patch.object(verify, "build", side_effect=RuntimeError("at build")):
-                with self.assertRaisesRegex(RuntimeError, "at build"):
-                    verify.verify()
+            with (patch.object(verify, "snapshot", return_value=snapshot),
+                  patch.object(verify.subprocess, "run", side_effect=run) as commands):
+                proof = verify.verify()
         finally:
             sys.setprofile(previous)
+        calls = [c for c in commands.call_args_list if c.args[0][-1] == "construct"]
+        self.assertEqual(len(calls), 2 + len(verify.construction_cases.INVALID))
+        self.assertEqual(proof["construction"]["reference"], construction)
 
 
 if __name__ == "__main__":

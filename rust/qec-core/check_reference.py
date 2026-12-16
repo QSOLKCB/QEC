@@ -148,7 +148,8 @@ if __name__ == "__main__":
         actual = construction_run(root, requests)
         actual.check_returncode()
         check_output(actual.stdout, replies, requests)
-        print(f"QRS-002 matched {manifest['cases']} construction records {manifest['by_kind']}")
+        counts = {kind: manifest["by_kind"][kind] for kind in sorted(manifest["by_kind"])}
+        print(f"QRS-002 matched {manifest['cases']} construction records {counts}")
         check_output(valid_output(root, stream), output, stream)
         check_output(valid_output(root, extra), answers, extra)
     print("Python and Rust matched all 5107 reference records and 3 overflow cases")

@@ -63,20 +63,28 @@ fn run(line: &str) -> Option<String> {
 
 fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut output = io::BufWriter::new(io::stdout().lock());
-    let mut line = String::new();
+    // Commit stdout only after EOF. Bound memory even for an endless stream.
+    const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+    let mut output = Vec::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        let size = input.by_ref().take(16385).read_line(&mut line)?;
+        let size = input.by_ref().take(16385).read_until(b'\n', &mut line)?;
         if size == 0 {
             break;
         }
-        if let Some(answer) = (size <= 16384).then(|| run(&line)).flatten() {
+        let answer = std::str::from_utf8(&line).ok()
+            .filter(|_| size <= 16384)
+            .and_then(run)
+            .filter(|s| s.len() < MAX_OUTPUT - output.len());
+        if let Some(answer) = answer {
             writeln!(output, "{answer}")?;
         } else {
             eprintln!("INVALID_INPUT");
             std::process::exit(2);
         }
     }
-    output.flush()
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&output)?;
+    stdout.flush()
 }

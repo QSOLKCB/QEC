@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
-import struct
+import os
 import subprocess
 import tempfile
 
@@ -26,13 +26,11 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
-def pinned(path):
-    source = (ROOT / path).read_bytes()
-    if sha256(source).hexdigest() != REFERENCE[path]:
-        raise ValueError(f"reference drift: {path}")
-    scope = {"__name__": "pinned_reference"}
-    exec(compile(source, path, "exec", dont_inherit=True), scope)
-    return scope
+def check_sources():
+    # Identity check only. Never evaluate Python reference code in a receipt.
+    for path, digest in REFERENCE.items():
+        if sha256((ROOT / path).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"reference drift: {path}")
 
 
 def cases():
@@ -69,86 +67,108 @@ def bits(xs):
     return "".join(map(str, xs.flat))
 
 
-def corpus():
-    detector = pinned("src/qec/analysis/trapping_sets.py")["TrappingSetDetector"]
-    probe = pinned("src/qec/decoder/stability_probe.py")["BPStabilityProbe"]
-    inputs, expected = [], []
-    totals = Counter()
-    for h, e, z, a, b, budget, target, llr, limit in cases():
-        m, n = h.shape
-        fields = (m, n, bits(h) or "-", bits(e) or "-", len(z), bits(z) or "-",
-                  a, b, budget, bits(target) or "-", ",".join(map(str, llr)) or "-", limit)
-        inputs.append(" ".join(map(str, fields)))
-        ets = detector(max_a=a, max_b=b, budget=budget).detect(h)
-        rows = [np.flatnonzero(row).tolist() for row in h]
-        cols = [np.flatnonzero(col).tolist() for col in h.T]
-        ok, iterations, osc, cutoff = probe(iterations=limit)._run_min_sum(
-            h, m, n, target, np.asarray(llr, dtype=float), rows, cols,
-        )
-        outcome = "C" if ok else "D" if cutoff else "S"
-        totals[outcome] += 1
-        totals["complete" if ets["complete"] else "partial"] += 1
-        bad = np.argwhere((h @ z.T) % 2)
-        witness = ",".join(map(str, bad[0])) if len(bad) else "-"
-        counts = ";".join(f"{i},{j},{k}" for (i, j), k in sorted(ets["counts"].items()))
-        values = (bits((h @ e) % 2), witness, ets["evaluated"], int(ets["complete"]),
-                  ets["min_size"], ets["total"], counts,
-                  ",".join(map(str, ets["variable_participation"])),
-                  outcome, iterations, struct.pack(">d", osc).hex())
-        expected.append("|".join(map(str, values)))
-    stream = ("\n".join(inputs) + "\n").encode("ascii")
-    output = ("\n".join(expected) + "\n").encode("ascii")
-    baseline = {
-        "schema": "qrs.reference.v1", "upstream": UPSTREAM, "sources": REFERENCE,
-        "cases": len(inputs), "outcomes": dict(totals),
-        "input_sha256": sha256(stream).hexdigest(),
-        "output_sha256": sha256(output).hexdigest(),
-    }
-    return stream, output, baseline
+def encode(record):
+    h, e, z, a, b, budget, target, llr, limit = record
+    m, n = h.shape
+    fields = (m, n, bits(h) or "-", bits(e) or "-", len(z), bits(z) or "-",
+              a, b, budget, bits(target) or "-", ",".join(map(str, llr)) or "-", limit)
+    return " ".join(map(str, fields))
 
 
-def check_output(actual, expected, stream):
-    if actual == expected:
-        return
-    rows, wanted = actual.splitlines(), expected.splitlines()
-    for index, (got, want) in enumerate(zip(rows, wanted)):
-        if got != want:
-            raise ValueError(f"case {index}: {stream.splitlines()[index]!r}\n"
-                             f"expected {want!r}\nactual   {got!r}")
-    raise ValueError(f"output length or framing mismatch: {len(actual)} vs {len(expected)}")
+BASELINE_SHA256 = "e63536aa97f8014feb0c677e55431176a62c1d4dfe5414a2ac8462df78c34563"
+
+
+def read_inputs(root):
+    paths = [root / name for name in ("Cargo.toml", "Cargo.lock", "verify.py", "reference.json")]
+    for folder in ("src", "tests"):
+        paths.extend(p for p in sorted((root / folder).rglob("*")) if p.is_file())
+    for extra in ("build.rs", ".cargo", "benches", "examples"):
+        if (root / extra).exists():
+            raise ValueError(f"unsupported build input: {extra}")
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in paths}
+
+
+@contextmanager
+def snapshot():
+    # Hash the very bytes written to the private build directory. Never
+    # build in the checkout or derive evidence from post-build source reads.
+    inputs = read_inputs(HERE)
+    hashes = {name: sha256(data).hexdigest() for name, data in inputs.items()}
+    if hashes["reference.json"] != BASELINE_SHA256:
+        raise ValueError("reference corpus drift")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, data in inputs.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        yield root, hashes, json.loads(inputs["reference.json"])
+        if read_inputs(root) != inputs or read_inputs(HERE) != inputs:
+            raise ValueError("source changed during verification")
+
+
+def build(root):
+    subprocess.run(["cargo", "test", "--offline", "--locked", "--target-dir", "target"],
+                   cwd=root, check=True, timeout=180, shell=False)
+    subprocess.run(["cargo", "build", "--offline", "--locked", "--release",
+                    "--target-dir", "target"], cwd=root, check=True, timeout=180, shell=False)
+
+
+def execute(root, stream, timeout=90):
+    # Fixed executable within the fresh build. All records travel on stdin.
+    return subprocess.run(["./target/release/qec-core"], cwd=root, input=stream,
+                          capture_output=True, timeout=timeout, shell=False)
+
+
+def valid_output(root, stream):
+    result = execute(root, stream)
+    if result.returncode or result.stderr:
+        raise ValueError(f"Rust execution failed: {result.stderr!r}")
+    return result.stdout
 
 
 def verify():
-    stream, expected, baseline = corpus()
-    if canonical(baseline) + b"\n" != (HERE / "reference.json").read_bytes():
-        raise ValueError("reference corpus drift")
-    with tempfile.TemporaryDirectory() as tmp:
-        cargo = ["cargo", "test", "--offline", "--locked", "--target-dir", tmp]
-        subprocess.run(cargo, cwd=HERE, check=True, timeout=180)
-        cargo[1] = "build"
-        subprocess.run([*cargo, "--release"], cwd=HERE, check=True, timeout=180)
-        exe = Path(tmp) / "release" / "qec-core"
-        for _ in range(2):
-            result = subprocess.run([exe], input=stream, capture_output=True, timeout=90)
-            if result.returncode or result.stderr:
-                raise ValueError(f"Rust execution failed: {result.stderr!r}")
-            check_output(result.stdout, expected, stream)
+    check_sources()
+    with snapshot() as (root, hashes, baseline):
+        stream = "".join(encode(row) + "\n" for row in cases()).encode("ascii")
+        if sha256(stream).hexdigest() != baseline["input_sha256"]:
+            raise ValueError("reference input drift")
+        build(root)
+        output = valid_output(root, stream)
+        if sha256(output).hexdigest() != baseline["output_sha256"]:
+            raise ValueError("reference output mismatch")
+        if valid_output(root, stream) != output:
+            raise ValueError("Rust replay mismatch")
+        # The valid prefix alone would have flushed several output buffers.
+        prefix = b"1 2 11 10 1 11 2 1 3 1 2,2 1\n" * 1024
         invalid = [
             b"1 1 2 0 1 1 1 1 1 0 2 1", b"1 1 0 - 1 1 1 1 1 0 2 1",
             b"1 1 1 1 1 1 1 1 1 0 NaN 1", b"1 1 1 1 1 1 1 1 500001 0 2 1",
             b"65 0 - - 0 - 0 0 0 - - 0", b"bad", b"x" * 16385,
+            prefix + b"bad", prefix + b"\xff", prefix + b"x" * 16385,
         ]
         for row in invalid:
-            result = subprocess.run([exe], input=row + b"\n", capture_output=True, timeout=5)
+            result = execute(root, row + b"\n", timeout=5)
             if (result.returncode, result.stdout, result.stderr) != (2, b"", b"INVALID_INPUT\n"):
-                raise ValueError(f"unexpected rejection behaviour for {row[:80]!r}")
-    paths = [HERE / f for f in ("Cargo.toml", "Cargo.lock", "verify.py", "reference.json")]
-    paths += sorted((HERE / "src").glob("*.rs")) + sorted((HERE / "tests").glob("*.rs"))
+                raise ValueError(f"unexpected rejection behaviour for {row[-80:]!r}")
+    check_sources()
     proof = {"schema": "qrs.parity.v1", "reference": baseline, "replays": 2,
-             "invalid_cases": len(invalid), "mismatches": 0,
-             "files": {p.relative_to(HERE).as_posix(): sha256(p.read_bytes()).hexdigest()
-                       for p in paths}}
+             "invalid_cases": len(invalid), "mismatches": 0, "files": hashes}
     return {**proof, "sha256": sha256(canonical(proof)).hexdigest()}
+
+
+def publish(path, data):
+    # A same-directory hard link publishes atomically without replacing
+    # either an existing receipt or a concurrent writer's successful result.
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.link(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
@@ -159,8 +179,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     data = canonical(verify()) + b"\n"
     if args.receipt:
-        with args.receipt.open("xb") as handle:
-            handle.write(data)
+        publish(args.receipt, data)
     if args.check and args.check.read_bytes() != data:
         raise SystemExit("receipt mismatch")
     print(data.decode(), end="")

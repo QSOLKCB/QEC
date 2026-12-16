@@ -91,3 +91,19 @@ fn cutoff_degree_one_and_last_iteration() {
     assert_eq!(one.trial(&[2], &[0.0], 3), Err(Error::NonBinary));
     assert_eq!(one.trial(&[], &[0.0], 3), Err(Error::Shape));
 }
+
+#[test]
+fn finite_llrs_can_overflow_before_convergence_or_cutoff() {
+    let h = Matrix::dense(1, 2, &[1, 1]).unwrap();
+    for llr in [[1e308, 1e308], [-1e308, -1e308]] {
+        let trial = h.trial(&[0], &llr, 2).unwrap();
+        assert_eq!((trial.outcome, trial.iterations), (Outcome::Converged, 1));
+    }
+    // The first row still overflows, but the empty second check cannot be met.
+    let g = Matrix::dense(2, 2, &[1, 1, 0, 0]).unwrap();
+    let trial = g.trial(&[0, 1], &[1e308, 1e308], 2).unwrap();
+    assert_eq!((trial.outcome, trial.iterations), (Outcome::Cutoff, 1));
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_eq!(h.trial(&[0], &[bad, 1.0], 2), Err(Error::NonFinite));
+    }
+}

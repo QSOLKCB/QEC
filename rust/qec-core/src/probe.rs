@@ -57,9 +57,8 @@ impl Matrix {
                             total += incoming[other];
                         }
                     }
-                    if !total.is_finite() {
-                        return Err(Error::NonFinite);
-                    }
+                    // Only channel inputs must be finite. As in the Python
+                    // trial, let IEEE overflow reach the decision and cutoff.
                     outgoing[edge] = total;
                 }
             }
@@ -80,9 +79,6 @@ impl Matrix {
                 let mut total = llr[j];
                 for &(_, edge) in neighbours {
                     total += incoming[edge];
-                }
-                if !total.is_finite() {
-                    return Err(Error::NonFinite);
                 }
                 hard[j] = u8::from(total < 0.0);
             }

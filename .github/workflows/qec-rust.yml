@@ -29,7 +29,11 @@ jobs:
           rustc --version --verbose
           cargo --version
           python -m pip install numpy==2.3.5
-      - name: Compile offline, compare and replay the receipt
+      - name: Compare the live Python probes and Rust outside receipt handling
+        run: python rust/qec-core/check_reference.py
+      - name: Check isolation, source drift and atomic publication
+        run: python rust/qec-core/verify_tests.py -v
+      - name: Compile offline and replay against the frozen transcript digest
         run: |
           python rust/qec-core/verify.py --receipt "$RUNNER_TEMP/parity.json"
           python rust/qec-core/verify.py --check "$RUNNER_TEMP/parity.json"
